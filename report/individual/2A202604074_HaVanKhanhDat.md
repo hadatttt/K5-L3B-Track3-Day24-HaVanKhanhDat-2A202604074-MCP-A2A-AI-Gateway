@@ -40,6 +40,11 @@ Số lấy từ `results/runs.csv` (cột `note`, `requests`, `server_calls`, `r
 | `fault=0.05` | 88bbf0d9e08d | 352 | 369 | 17 | 0 | 0 |
 | `fault=0.2` | 88bbf0d9e08d | 349 | 445 | 96 | 1 | 1 |
 
+Ngoài 3 dòng trên, `runs.csv` có 1 dòng `dev` (trước khi commit dự đoán) và 2 dòng `final`
+(server không lỗi, 352 request, 0 retry, 0 fallback). Lần `final` thứ hai chạy lại vì tôi sửa
+`workflow.py` chỉ để tách một dòng regex quá 100 ký tự (lỗi `ruff`), logic không đổi; bài được
+chấm theo lần `final` cuối.
+
 Giải thích bằng số (nêu metric và điều kiện cho mọi so sánh):
 
 - Retry che được lỗi tới mức `fault` nào? Ở `fault=0.05`, 17 lỗi 503 đều được retry che hết:
@@ -89,13 +94,13 @@ Một kịch bản naive crash hoặc gọi trùng, và cơ chế nào trong `re
 ## 3. Phân tích 3 case
 
 Mỗi case: lời khách nói gì, agent nào gọi tool nào, `evidence_ref` nào, kết luận và confidence.
-(Ref lấy từ lần chạy `final`.)
+(Ref lấy từ lần chạy `final` cuối cùng trong `results/runs.csv`.)
 
 ### 3.1 Một case `insufficient_evidence`
 
 `L3A_MOCK_007` — khách: "I paid for order 17730abf… and never heard back. What happened?".
 Regex không khớp intent nào (`INTENT_UNKNOWN`). Coordinator giao `LOOKUP_ORDER` cho order-agent;
-`get_order` trả evidence `ev_MOCK_-HpIjLa3RyVZKtOmtcTFzn-XWIxlTipv` với `data.found = false`
+`get_order` trả evidence `ev_MOCK_l8O0q7nJCyPntW3HWzMG9eFMLCXUk7fp` với `data.found = false`
 (order-agent handoff `ORDER_NOT_FOUND`). Đây là **bằng chứng vắng mặt**: đơn không tồn tại trong
 hệ thống nên không thể kiểm tra thanh toán hay giao hàng. Kết luận `insufficient_evidence`,
 `needs_investigation`, confidence 0,3, hoàn 0, hành động `REQUEST_ORDER_DETAILS_FROM_CUSTOMER`,
@@ -106,15 +111,15 @@ cũng theo `order_id` không tồn tại.
 ### 3.2 Một case có `data_conflicts`
 
 `L3A_MOCK_021` — khách: "arrived 22 days late. I want compensation." Intent `DELIVERY`.
-order-agent `get_order` (`ev_MOCK_iUyEISxLEoKPP3mpoSA_iwOuZNpowI5w`): giao 2018-01-08 17:35.
-shipment-agent `get_shipment` (`ev_MOCK_AL6R7ns2VI53n-dLmTiJJqgkzXrFbYa1`): giao 2018-01-09 19:35.
+order-agent `get_order` (`ev_MOCK_WxwZuNebUKCbG4FeFv93mq6YSMbxefPd`): giao 2018-01-08 17:35.
+shipment-agent `get_shipment` (`ev_MOCK_U4u2W5arjoNd_nyHTN6EhL9hQeGjgNoF`): giao 2018-01-09 19:35.
 Hai nguồn lệch → policy-agent gọi `get_policy(data_sources)`
-(`ev_MOCK_r6n4qoK8WwrJjAqAZ0Q-arfo5eypcDQe`): "Carrier tracking (shipment) is authoritative" → dùng
+(`ev_MOCK_Kas0cpkn9t9xGrjYIXvr5jUtRenaFcvU`): "Carrier tracking (shipment) is authoritative" → dùng
 shipment, ghi `data_conflicts = [{field: delivered_at, sources: [order, shipment],
 selected_source: shipment, resolution_code: POLICY_DATA_SOURCES_PRIORITY}]`. Ngày hẹn
 2017-12-18 → trễ 22 ngày lịch (khớp lời khách, nhưng tính từ evidence). Policy `late_delivery`
-(`ev_MOCK_3LbW1DypgsWyDR8F8tHrHYgkSyNI86X7`): hoàn tổng freight. Items
-(`ev_MOCK_Cf5K07wma-CA483qah3ydaDsAHBQvEOw`): `shipping_limit_date` muộn nhất 2017-12-04 03:31, bàn
+(`ev_MOCK_fyV9xyehPECx43ddRumue8Qct3axRFFP`): hoàn tổng freight. Items
+(`ev_MOCK_9Eoh6ULCsODfgXGcExqM0wYjEvNOJmdu`): `shipping_limit_date` muộn nhất 2017-12-04 03:31, bàn
 giao 2017-11-29 18:59 → seller giao đúng hạn → `late_delivery_logistics`, bên chịu trách nhiệm
 `logistics_provider` `carrier_loggi`, hoàn 14,10 BRL, confidence 0,9. Ở case này xung đột không
 đổi kết luận (cả hai ngày đều trễ), nhưng ghi lại để người duyệt thấy nguồn nào được chọn.
@@ -156,4 +161,40 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 
 ## 6. Bonus (nếu làm)
 
-Không làm bài nâng cao.
+Làm cả hai bài. Code trong `advanced/`, cách chạy trong [advanced/README.md](../../advanced/README.md).
+Test: `pytest -q advanced/tests` → 13 passed (client in-process cho MCP Apps, thứ tự sự kiện cho
+AG-UI).
+
+**Bài 1 · MCP Apps (`advanced/case_review/`).** Server `case-review` chỉ đọc `outputs/` và
+`traces/`: `review_case` (gắn `ui://case-review/review.html`, MIME `text/html;profile=mcp-app`,
+trả `structuredContent` + text tóm tắt), `flag_case` (`visibility=["app"]`, idempotent theo
+`(case_id, reason_code)`, ghi `review/flags.jsonl`), `list_cases`, `list_flagged`. `case_id`
+được kiểm bằng `CASE_ID_PATTERN` trước khi đọc file (`../secrets` bị từ chối, có test). UI là HTML
+tự chứa, nói JSON-RPC qua `postMessage` (`ui/initialize`, `initialized`, `tool-input`,
+`tool-result`, `tools/call`, `size-changed`), chỉ nhận message từ `window.parent`, render bằng
+`textContent`. Demo bằng host tối giản `demo_host.py` (đóng vai `examples/basic-host`): duyệt
+`L3A_MOCK_002`, `L3A_MOCK_021` (có data conflict), `L3A_MOCK_032`, và đánh dấu `L3A_MOCK_032` lý do
+`NEEDS_HUMAN_REVIEW` (case tôi không chắc ở mục 3.3). Ghi chú trung thực: công cụ tự động hoá
+trình duyệt của tôi không bấm được vào nút bên trong iframe sandbox, nên lần đánh dấu được gửi
+bằng cùng lời gọi MCP `flag_case` mà UI gửi; nút Flag trong UI được kiểm bằng tay. Ảnh chụp được
+lấy trước lần chạy `final` cuối, nên `ev_...` trong ảnh khác ref trong `submission.zip`.
+
+![review 021](../../advanced/docs/case-review-021-conflict.jpg)
+![review 032 flagged](../../advanced/docs/case-review-032-flagged.jpg)
+
+**Bài 2 · AG-UI (`advanced/agui/`).** `POST /agent` nhận `RunAgentInput`, stream SSE. Không sửa
+`solve_case`: `ObservingGateway` bọc `ResilientGateway` → `TOOL_CALL_START/ARGS/END/RESULT`
+(RESULT chỉ có `evidence_ref`, `domain`, `found`, số lần retry); `ObservingTrace` bọc `TraceWriter`
+→ `STEP_STARTED/FINISHED` theo `task_assigned`/`handoff` và `STATE_DELTA add /timeline/-`; output
+→ `STATE_DELTA replace /output` + tin nhắn tóm tắt. Trace demo ghi vào `traces/agui-trace.jsonl`,
+không trộn vào trace nộp bài. Chat trả lời chỉ từ output của cùng `threadId` (luật từ khoá, không
+LLM). Lỗi solver → `RUN_ERROR` và dừng stream. Demo với `day24 mock-server --fault-rate 0.05`:
+`L3A_MOCK_002` có `get_order` bị 503, timeline hiện "retried ×1" và điều tra vẫn hoàn tất.
+
+![AG-UI timeline](../../advanced/docs/agui-timeline-021.jpg)
+![AG-UI retry](../../advanced/docs/agui-retry-fault005.jpg)
+
+Thảo luận ngắn: tách server duyệt khỏi Evidence Gateway để người duyệt không thể sinh evidence
+mới hay sửa output (chỉ đọc + ghi cờ riêng); nên bắt người duyệt khi confidence < 0,6, có
+`data_conflicts`, hoặc hoàn tiền lớn; không đưa key, prompt, dữ liệu khách đầy đủ qua `postMessage`
+hay SSE — vì vậy `TOOL_CALL_RESULT` chỉ mang tóm tắt.

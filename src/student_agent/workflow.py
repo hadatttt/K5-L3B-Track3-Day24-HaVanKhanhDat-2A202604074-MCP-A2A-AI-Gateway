@@ -30,7 +30,8 @@ from .trace import TraceWriter
 # ---------------------------------------------------------------------------------------------
 
 INTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("refund", re.compile(r"refund for canceled|haven't received my refund|where is the refund", re.I)),
+    ("refund", re.compile(
+        r"refund for canceled|haven't received my refund|where is the refund", re.I)),
     ("canceled", re.compile(r"cancel", re.I)),
     ("unavailable", re.compile(r"out of stock|unavailable", re.I)),
     ("delivery", re.compile(r"late|promised date|never received|arrived", re.I)),

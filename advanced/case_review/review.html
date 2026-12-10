@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Case review</title>
+<style>
+  :root { --fg:#1d2330; --muted:#667085; --line:#e4e7ec; --bg:#fff; --soft:#f6f7f9;
+          --ok:#2f7d4f; --warn:#b54708; --bad:#b42318; --accent:#2e548a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         color:var(--fg); background:var(--bg); }
+  main { padding:16px 18px 20px; max-width:900px; }
+  h1 { font-size:18px; margin:0 0 2px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted);
+       margin:18px 0 6px; }
+  .sub { color:var(--muted); margin-bottom:10px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0; }
+  .chip { border:1px solid var(--line); border-radius:999px; padding:2px 10px; background:var(--soft); }
+  .chip.action_required { border-color:#f5c48a; background:#fff6ec; color:var(--warn); }
+  .chip.no_action { border-color:#a6d8b8; background:#eff8f2; color:var(--ok); }
+  .chip.needs_investigation { border-color:#f3b2ab; background:#fdf1f0; color:var(--bad); }
+  .money { font-size:22px; font-weight:600; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-weight:600; color:var(--muted); font-size:12px; }
+  td.mono, .mono { font-family:ui-monospace, Consolas, monospace; font-size:12px; }
+  .unlinked { color:var(--bad); font-weight:600; }
+  .empty { color:var(--muted); font-style:italic; }
+  .flagbox { display:flex; gap:8px; align-items:center; margin-top:8px; flex-wrap:wrap; }
+  select, button { font:inherit; padding:4px 10px; border-radius:6px; border:1px solid var(--line); }
+  button { background:var(--accent); color:#fff; border-color:var(--accent); cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Case review</h1>
+  <div class="sub" id="subtitle">Waiting for the host to send a review_case result…</div>
+  <div class="chips" id="chips"></div>
+
+  <h2>Refund</h2>
+  <div class="money" id="refund">–</div>
+  <table><thead><tr><th>reason_code</th><th>amount (BRL)</th><th>entity_id</th></tr></thead>
+    <tbody id="lines"></tbody></table>
+
+  <h2>Responsible parties &amp; actions</h2>
+  <div class="chips" id="parties"></div>
+  <div class="chips" id="actions"></div>
+
+  <h2>Data conflicts</h2>
+  <table><thead><tr><th>field</th><th>sources</th><th>selected</th><th>resolution</th></tr></thead>
+    <tbody id="conflicts"></tbody></table>
+
+  <h2>Evidence → agent</h2>
+  <table><thead><tr><th>evidence_ref</th><th>consumed by</th></tr></thead>
+    <tbody id="evidence"></tbody></table>
+
+  <h2>Trace timeline</h2>
+  <table><thead><tr><th>time</th><th>actor</th><th>event</th><th>decision / tool</th></tr></thead>
+    <tbody id="timeline"></tbody></table>
+
+  <h2>Operator review</h2>
+  <div class="flagbox">
+    <select id="reason">
+      <option value="NEEDS_HUMAN_REVIEW">NEEDS_HUMAN_REVIEW</option>
+      <option value="WRONG_PRIMARY_ISSUE">WRONG_PRIMARY_ISSUE</option>
+      <option value="WRONG_REFUND_AMOUNT">WRONG_REFUND_AMOUNT</option>
+      <option value="EVIDENCE_NOT_LINKED">EVIDENCE_NOT_LINKED</option>
+    </select>
+    <button id="flag" disabled>Flag case</button>
+    <span id="status"></span>
+  </div>
+  <div class="chips" id="flags"></div>
+</main>
+<script>
+(() => {
+  "use strict";
+  let nextId = 1;
+  const pending = new Map();
+  let current = null;
+
+  // JSON-RPC over postMessage to the host. Only the parent window is trusted.
+  function send(msg) { window.parent.postMessage(msg, "*"); }
+  function request(method, params) {
+    const id = nextId++;
+    send({ jsonrpc: "2.0", id, method, params });
+    return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+  }
+  function notify(method, params) { send({ jsonrpc: "2.0", method, params: params || {} }); }
+
+  const $ = (id) => document.getElementById(id);
+  function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+  function cell(row, text, cls) {
+    const td = document.createElement("td");
+    td.textContent = text == null || text === "" ? "–" : String(text);   // text only, no HTML parsing
+    if (cls) td.className = cls;
+    row.appendChild(td);
+  }
+  function chip(parent, text, cls) {
+    const s = document.createElement("span");
+    s.className = "chip" + (cls ? " " + cls : "");
+    s.textContent = text;
+    parent.appendChild(s);
+  }
+  function emptyRow(tbody, cols, text) {
+    const tr = document.createElement("tr"); const td = document.createElement("td");
+    td.colSpan = cols; td.className = "empty"; td.textContent = text; tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+
+  function render(r) {
+    current = r;
+    const a = r.assessment || {};
+    $("title").textContent = "Case " + r.case_id;
+    $("subtitle").textContent = (r.timeline || []).length + " trace events · " +
+      (r.evidence || []).length + " evidence refs";
+    clear($("chips"));
+    chip($("chips"), a.primary_issue || "?");
+    chip($("chips"), a.case_status || "?", a.case_status);
+    chip($("chips"), "confidence " + a.confidence);
+    if ((r.unlinked_refs || []).length) chip($("chips"), r.unlinked_refs.length + " unlinked ref(s)", "needs_investigation");
+
+    $("refund").textContent = "R$ " + Number(r.recommended_refund_brl || 0).toFixed(2);
+    clear($("lines"));
+    (r.refund_lines || []).forEach((l) => { const tr = document.createElement("tr");
+      cell(tr, l.reason_code); cell(tr, Number(l.amount_brl).toFixed(2)); cell(tr, l.entity_id, "mono");
+      $("lines").appendChild(tr); });
+    if (!(r.refund_lines || []).length) emptyRow($("lines"), 3, "No refund");
+
+    clear($("parties")); clear($("actions"));
+    (r.responsible_parties || []).forEach((p) => chip($("parties"), p.party_type + (p.party_id ? ": " + p.party_id : "")));
+    if (!(r.responsible_parties || []).length) chip($("parties"), "no responsible party");
+    (r.resolution_actions || []).forEach((x) => chip($("actions"), x));
+
+    clear($("conflicts"));
+    (r.data_conflicts || []).forEach((c) => { const tr = document.createElement("tr");
+      cell(tr, c.field); cell(tr, (c.sources || []).join(" vs ")); cell(tr, c.selected_source); cell(tr, c.resolution_code);
+      $("conflicts").appendChild(tr); });
+    if (!(r.data_conflicts || []).length) emptyRow($("conflicts"), 4, "No conflict between sources");
+
+    clear($("evidence"));
+    (r.evidence || []).forEach((e) => { const tr = document.createElement("tr");
+      cell(tr, e.evidence_ref, "mono"); cell(tr, e.consumed_by.join(", "), e.linked ? "" : "unlinked");
+      $("evidence").appendChild(tr); });
+
+    clear($("timeline"));
+    (r.timeline || []).forEach((t) => { const tr = document.createElement("tr");
+      cell(tr, (t.occurred_at || "").slice(11, 23), "mono"); cell(tr, t.actor + (t.target ? " → " + t.target : ""));
+      cell(tr, t.event_type); cell(tr, [t.decision_code, t.tool_name].filter(Boolean).join(" · "));
+      $("timeline").appendChild(tr); });
+
+    renderFlags(r.flags || []);
+    $("flag").disabled = false;
+    reportSize();
+  }
+
+  function renderFlags(flags) {
+    clear($("flags"));
+    flags.forEach((f) => chip($("flags"), "flagged: " + f.reason_code, "needs_investigation"));
+  }
+
+  async function flag() {
+    if (!current) return;
+    $("flag").disabled = true;
+    $("status").textContent = "Flagging…";
+    try {
+      const res = await request("tools/call", { name: "flag_case",
+        arguments: { case_id: current.case_id, reason_code: $("reason").value } });
+      if (res && res.isError) throw new Error("tool error");
+      const sc = res.structuredContent || JSON.parse(((res.content || [])[0] || {}).text || "{}");
+      $("status").textContent = sc.created ? "Flag recorded." : "Already flagged with this reason.";
+      const flags = (current.flags || []).filter((f) => f.reason_code !== sc.flag.reason_code);
+      flags.push(sc.flag); current.flags = flags; renderFlags(flags);
+    } catch (err) {
+      $("status").textContent = "Flag failed.";
+    } finally { $("flag").disabled = false; reportSize(); }
+  }
+
+  let lastH = 0;
+  function reportSize() {
+    const h = Math.ceil(document.documentElement.scrollHeight);
+    if (h !== lastH) { lastH = h; notify("ui/notifications/size-changed",
+      { width: Math.ceil(document.documentElement.scrollWidth), height: h }); }
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;           // only the host
+    const msg = event.data;
+    if (!msg || msg.jsonrpc !== "2.0") return;
+    if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+      const p = pending.get(msg.id); pending.delete(msg.id);
+      msg.error ? p.reject(msg.error) : p.resolve(msg.result);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-input") {
+      const args = (msg.params || {}).arguments || {};
+      $("subtitle").textContent = "Loading review of " + (args.case_id || "?") + "…";
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const result = msg.params || {};
+      if (result.structuredContent) render(result.structuredContent);
+    }
+  });
+
+  $("flag").addEventListener("click", flag);
+  new ResizeObserver(reportSize).observe(document.body);
+
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "case-review", version: "1.0.0" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+  }).then(() => notify("ui/notifications/initialized"))
+    .catch(() => { $("subtitle").textContent = "Host refused ui/initialize."; });
+})();
+</script>
+</body>
+</html>

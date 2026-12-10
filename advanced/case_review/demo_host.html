@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Demo MCP Apps host · case-review</title>
+<style>
+  body { margin:0; font:14px/1.4 system-ui, "Segoe UI", sans-serif; color:#1d2330; background:#eef1f5; }
+  header { padding:10px 16px; background:#1a3355; color:#fff; }
+  header small { opacity:.75; margin-left:8px; }
+  .wrap { display:flex; gap:14px; padding:14px; align-items:flex-start; }
+  aside { width:290px; background:#fff; border-radius:8px; padding:10px; max-height:calc(100vh - 80px); overflow:auto; }
+  aside h3 { margin:4px 0 8px; font-size:13px; color:#667085; text-transform:uppercase; }
+  .case { display:block; width:100%; text-align:left; border:0; background:none; padding:5px 6px;
+          border-radius:5px; cursor:pointer; font:inherit; }
+  .case:hover, .case.active { background:#e8f0fe; }
+  .case small { color:#667085; display:block; font-size:11px; }
+  .frame { flex:1; background:#fff; border-radius:8px; overflow:hidden; min-height:200px; }
+  iframe { width:100%; border:0; height:400px; display:block; }
+  #log { font:11px ui-monospace, Consolas, monospace; color:#667085; margin-top:10px; white-space:pre-wrap; }
+  #flags { font-size:12px; }
+</style>
+</head>
+<body>
+<header><b>Demo MCP Apps host</b><small>server: case-review · UI: ui://case-review/review.html</small></header>
+<div class="wrap">
+  <aside>
+    <h3>Cases (list_cases)</h3>
+    <div id="cases"></div>
+    <h3 style="margin-top:14px">Flagged (list_flagged)</h3>
+    <div id="flags"></div>
+    <div id="log"></div>
+  </aside>
+  <div class="frame"><iframe id="view" sandbox="allow-scripts" title="case review app"></iframe></div>
+</div>
+<script>
+(() => {
+  "use strict";
+  const view = document.getElementById("view");
+  let tools = {}, viewReady = false, queued = null;
+
+  async function mcp(method, params) {
+    const r = await fetch("/mcp", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method, params }) });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  }
+  function log(t) { const el = document.getElementById("log"); el.textContent = (t + "\n" + el.textContent).slice(0, 1500); }
+  function toView(msg) { view.contentWindow.postMessage(msg, "*"); }
+
+  async function openCase(caseId, btn) {
+    document.querySelectorAll(".case").forEach((b) => b.classList.toggle("active", b === btn));
+    const args = { case_id: caseId };
+    const result = await mcp("tools/call", { name: "review_case", arguments: args });
+    log("review_case(" + caseId + ") → " + ((result.content || [])[0] || {}).text);
+    const send = () => {
+      toView({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: args } });
+      toView({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: result });
+    };
+    viewReady ? send() : (queued = send);
+  }
+
+  async function refreshFlags() {
+    const r = await mcp("tools/call", { name: "list_flagged", arguments: {} });
+    const flags = (r.structuredContent || JSON.parse(r.content[0].text)).flags || [];
+    const box = document.getElementById("flags");
+    box.textContent = flags.length ? "" : "none";
+    flags.forEach((f) => { const d = document.createElement("div"); d.textContent = f.case_id + " · " + f.reason_code; box.appendChild(d); });
+  }
+
+  // Host side of the MCP Apps postMessage protocol.
+  window.addEventListener("message", async (event) => {
+    if (event.source !== view.contentWindow) return;
+    const msg = event.data || {};
+    if (msg.jsonrpc !== "2.0") return;
+    const reply = (result) => toView({ jsonrpc: "2.0", id: msg.id, result });
+    const fail = (message) => toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message } });
+    if (msg.method === "ui/initialize") {
+      reply({ protocolVersion: "2026-01-26", hostInfo: { name: "day24-demo-host", version: "1.0.0" },
+              hostCapabilities: { serverTools: {} }, hostContext: { theme: "light", displayMode: "inline" } });
+    } else if (msg.method === "ui/notifications/initialized") {
+      viewReady = true; log("view initialized"); if (queued) { queued(); queued = null; }
+    } else if (msg.method === "ui/notifications/size-changed") {
+      view.style.height = Math.max(200, msg.params.height) + "px";
+    } else if (msg.method === "tools/call") {
+      const name = (msg.params || {}).name, tool = tools[name];
+      const vis = (((tool || {})._meta || {}).ui || {}).visibility || ["model", "app"];
+      if (!tool || !vis.includes("app")) return fail("tool not available to the app: " + name);
+      try { const r = await mcp("tools/call", msg.params); log(name + " → " + JSON.stringify(r.structuredContent || r.content[0].text).slice(0, 160)); reply(r); refreshFlags(); }
+      catch (e) { fail(String(e)); }
+    } else if (msg.id !== undefined) { fail("unsupported method " + msg.method); }
+  });
+
+  (async () => {
+    const list = await mcp("tools/list", {});
+    list.tools.forEach((t) => { tools[t.name] = t; });
+    const uri = tools.review_case._meta.ui.resourceUri;
+    const res = await mcp("resources/read", { uri });
+    log("resource " + uri + " mime=" + res.contents[0].mimeType);
+    view.srcdoc = res.contents[0].text;
+    const cases = await mcp("tools/call", { name: "list_cases", arguments: {} });
+    const box = document.getElementById("cases");
+    (cases.structuredContent || JSON.parse(cases.content[0].text)).cases.forEach((c) => {
+      const b = document.createElement("button"); b.className = "case";
+      b.textContent = c.case_id;
+      const s = document.createElement("small"); s.textContent = c.primary_issue + " · " + c.confidence; b.appendChild(s);
+      b.addEventListener("click", () => openCase(c.case_id, b));
+      box.appendChild(b);
+    });
+    refreshFlags();
+    const params = new URLSearchParams(location.search);
+    const first = params.get("case");
+    if (first) { const btn = [...box.children].find((b) => b.firstChild.textContent === first); openCase(first, btn); }
+  })().catch((e) => log("error: " + e));
+})();
+</script>
+</body>
+</html>
