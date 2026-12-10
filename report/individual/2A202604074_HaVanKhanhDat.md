@@ -4,7 +4,7 @@ Fork: https://github.com/hadatttt/K5-L3B-Track3-Day24-HaVanKhanhDat-2A202604074-
 
 ## 0. Dự đoán (viết và commit TRƯỚC khi chạy thí nghiệm)
 
-Commit dự đoán: <điền mã commit>
+Commit dự đoán: `4bdf738` (`Du doan thi nghiem`, 2026-12-10T09:42:07Z, trước lần chạy `fault=0` lúc 09:42:15Z)
 
 Cơ sở dự đoán: lần chạy `dev` (fault=0) đo được `requests=352`, `server_calls=352` cho 100 case
 (trung bình 3,5 lời gọi/case). Mỗi lời gọi server lỗi độc lập với xác suất `f`; `ResilientGateway`
@@ -20,7 +20,14 @@ verifier hạ case xuống `insufficient_evidence` chứ không thành fallback.
 
 Sau khi chạy: dự đoán nào sai, sai vì cơ chế gì?
 
-<điền đối chiếu>
+- `fault=0`: đúng (0 retry, 0 fallback).
+- `fault=0.05`: dự đoán ≈ 18 retry, đo được 17 retry, 0 fallback — sai lệch 1 retry nằm trong dao
+  động ngẫu nhiên của tiêm lỗi (kỳ vọng 18,5, độ lệch chuẩn ≈ 4).
+- `fault=0.2`: dự đoán ≈ 85 retry và 0–1 fallback; đo được 96 retry và 1 fallback
+  (`L3A_MOCK_053`). Retry cao hơn kỳ vọng ~13 % vẫn trong dao động ngẫu nhiên; fallback đúng
+  khoảng dự đoán. Dự đoán "1–2 case bị verifier hạ cấp" **sai**: thực tế 0 case `SOURCE_DEGRADED`,
+  vì lời gọi duy nhất hỏng hẳn (`failures.transient = 1`) lại là `get_order`, tức đường
+  `gateway.call` → fallback của CLI, không phải `try_call`.
 
 ## 1. Thí nghiệm độ bền
 
@@ -29,37 +36,101 @@ Số lấy từ `results/runs.csv` (cột `note`, `requests`, `server_calls`, `r
 
 | `note` | `workflow_sha` | `requests` | `server_calls` | `retries` | `failures` | `fallback_cases` |
 |---|---|---|---|---|---|---|
-| `fault=0` | <điền> | <điền> | <điền> | <điền> | <điền> | <điền> |
-| `fault=0.05` | <điền> | <điền> | <điền> | <điền> | <điền> | <điền> |
-| `fault=0.2` | <điền> | <điền> | <điền> | <điền> | <điền> | <điền> |
+| `fault=0` | 88bbf0d9e08d | 352 | 352 | 0 | 0 | 0 |
+| `fault=0.05` | 88bbf0d9e08d | 352 | 369 | 17 | 0 | 0 |
+| `fault=0.2` | 88bbf0d9e08d | 349 | 445 | 96 | 1 | 1 |
 
 Giải thích bằng số (nêu metric và điều kiện cho mọi so sánh):
 
-- Retry che được lỗi tới mức `fault` nào? <điền>
-- Vì sao `server_calls` lớn hơn `requests` khi có lỗi, và lớn hơn bao nhiêu? <điền>
-- Case nào bị fallback ở `fault=0.2`, và điều đó ảnh hưởng gì tới kết luận của case? <điền>
+- Retry che được lỗi tới mức `fault` nào? Ở `fault=0.05`, 17 lỗi 503 đều được retry che hết:
+  `failures = 0`, `fallback_cases = 0`. Ở `fault=0.2`, retry che 96 lỗi nhưng 1 lời gọi lỗi cả
+  3 lần (`failures = 1`) → bắt đầu có fallback (`fallback_cases = 1`). Với 3 lần thử, tỉ lệ lời gọi
+  hỏng hẳn là f³: 0,000125 ở `fault=0.05` và 0,008 ở `fault=0.2`.
+- Vì sao `server_calls` lớn hơn `requests` khi có lỗi, và lớn hơn bao nhiêu? `requests` đếm lời gọi
+  logic của agent, `server_calls` đếm mọi lần thử thật tới server; mỗi retry là thêm 1 server_call
+  cho cùng 1 request. Ở `fault=0.05`: 369 − 352 = 17 = `retries`. Ở `fault=0.2`: 445 − 349 = 96 =
+  `retries`. Ở `fault=0`: 352 = 352. `cache_hits = 0` ở cả 3 điều kiện vì workflow không gọi lại
+  cùng `(case_id, tool, args)` trong một case.
+- Case nào bị fallback ở `fault=0.2`, và điều đó ảnh hưởng gì tới kết luận của case?
+  `L3A_MOCK_053`: `get_order` trả 503 ba lần liên tiếp → `GatewayError(transient)` → CLI ghi
+  `insufficient_evidence` / `needs_investigation`, confidence 0,2, không trích ref nào. Ở `fault=0`
+  case này là `late_delivery_logistics` hoàn 16,11 BRL phí ship, nên ở lần chạy `fault=0.2` case
+  này mất điểm nghiệp vụ. `requests` giảm từ 352 xuống 349 vì 3 lời gọi sau `get_order` của case
+  này (shipment, policy, items) không được thực hiện. Lần chạy `final` (fault=0) cho lại kết luận
+  đúng, 0 fallback.
 
 ## 2. Naive so với resilient (`day24 simulate`)
 
-<điền bảng kết quả `day24 simulate`>
+```text
+scenario           naive   calls | resilient calls retry dedup llm           detail
+happy_path         OK          4 | OK            4     0     0 -
+transient_timeout  CRASH       2 | OK            3     1     0 -             naive: TimeoutError: MCP tool get_payments timed out
+server_503_twice   CRASH       1 | OK            4     2     0 -             naive: RuntimeError: MCP tool get_order failed: 503 service unavailable
+hung_call          OK          2 | OK            3     1     0 -
+full_outage        CRASH       2 | FALLBACK      4     2     0 -             transient -> insufficient_evidence
+not_found          CRASH       1 | FALLBACK      1     0     0 -             not_found -> insufficient_evidence
+bad_response       CRASH       2 | FALLBACK      2     0     0 -             invalid_response -> insufficient_evidence
+duplicate_calls    OK          5 | OK            2     0     3 -
+llm_primary_down   CRASH       1 | OK            1     0     0 secondary     naive: LLMError: overloaded
+llm_bad_json       CRASH       1 | OK            1     0     0 secondary     naive: ValueError: no JSON object in response
+llm_all_down       CRASH       1 | FALLBACK      1     0     0 rule_fallback LLM down -> rule
+```
 
-Một kịch bản naive crash hoặc gọi trùng, và cơ chế nào trong `resilience.py` sửa nó: <điền>
+Một kịch bản naive crash hoặc gọi trùng, và cơ chế nào trong `resilience.py` sửa nó:
+
+- `server_503_twice`: naive crash ngay ở lời gọi đầu (1 call, `RuntimeError 503`). Resilient
+  phân loại lỗi bằng `classify()` (chuỗi "503"/"unavailable" thuộc `TRANSIENT_MARKERS` →
+  `ErrorKind.TRANSIENT`), `_call_with_retry` chờ backoff (`RetryPolicy.delay`, 0,5s × 2^(n−1) ±
+  25 % jitter) rồi thử lại: 4 call, 2 retry, kết quả OK.
+- `duplicate_calls`: naive gửi 5 lời gọi tới server; resilient chỉ 2 server call, 3 lần dedup nhờ
+  `idempotency_key(case_id, tool, args)` + cache `_results` và `_inflight` (các lời gọi trùng đồng
+  thời cùng chờ một future), nên server không bị gọi thừa và evidence_ref không bị nhân bản.
 
 ## 3. Phân tích 3 case
 
 Mỗi case: lời khách nói gì, agent nào gọi tool nào, `evidence_ref` nào, kết luận và confidence.
+(Ref lấy từ lần chạy `final`.)
 
 ### 3.1 Một case `insufficient_evidence`
 
-<điền case_id và phân tích>
+`L3A_MOCK_007` — khách: "I paid for order 17730abf… and never heard back. What happened?".
+Regex không khớp intent nào (`INTENT_UNKNOWN`). Coordinator giao `LOOKUP_ORDER` cho order-agent;
+`get_order` trả evidence `ev_MOCK_-HpIjLa3RyVZKtOmtcTFzn-XWIxlTipv` với `data.found = false`
+(order-agent handoff `ORDER_NOT_FOUND`). Đây là **bằng chứng vắng mặt**: đơn không tồn tại trong
+hệ thống nên không thể kiểm tra thanh toán hay giao hàng. Kết luận `insufficient_evidence`,
+`needs_investigation`, confidence 0,3, hoàn 0, hành động `REQUEST_ORDER_DETAILS_FROM_CUSTOMER`,
+trích đúng một ref trên; verifier `PASS`. Không phải `unsupported_claim` vì không có evidence nào
+nói ngược lời khách — chỉ là không có evidence. Không gọi thêm payment/shipment vì mọi tool khác
+cũng theo `order_id` không tồn tại.
 
 ### 3.2 Một case có `data_conflicts`
 
-<điền case_id và phân tích>
+`L3A_MOCK_021` — khách: "arrived 22 days late. I want compensation." Intent `DELIVERY`.
+order-agent `get_order` (`ev_MOCK_iUyEISxLEoKPP3mpoSA_iwOuZNpowI5w`): giao 2018-01-08 17:35.
+shipment-agent `get_shipment` (`ev_MOCK_AL6R7ns2VI53n-dLmTiJJqgkzXrFbYa1`): giao 2018-01-09 19:35.
+Hai nguồn lệch → policy-agent gọi `get_policy(data_sources)`
+(`ev_MOCK_r6n4qoK8WwrJjAqAZ0Q-arfo5eypcDQe`): "Carrier tracking (shipment) is authoritative" → dùng
+shipment, ghi `data_conflicts = [{field: delivered_at, sources: [order, shipment],
+selected_source: shipment, resolution_code: POLICY_DATA_SOURCES_PRIORITY}]`. Ngày hẹn
+2017-12-18 → trễ 22 ngày lịch (khớp lời khách, nhưng tính từ evidence). Policy `late_delivery`
+(`ev_MOCK_3LbW1DypgsWyDR8F8tHrHYgkSyNI86X7`): hoàn tổng freight. Items
+(`ev_MOCK_Cf5K07wma-CA483qah3ydaDsAHBQvEOw`): `shipping_limit_date` muộn nhất 2017-12-04 03:31, bàn
+giao 2017-11-29 18:59 → seller giao đúng hạn → `late_delivery_logistics`, bên chịu trách nhiệm
+`logistics_provider` `carrier_loggi`, hoàn 14,10 BRL, confidence 0,9. Ở case này xung đột không
+đổi kết luận (cả hai ngày đều trễ), nhưng ghi lại để người duyệt thấy nguồn nào được chọn.
 
 ### 3.3 Một case bạn làm sai hoặc không chắc
 
-<điền case_id, vì sao sai hoặc không chắc, sẽ sửa thế nào>
+`L3A_MOCK_032` — khách: "came way after the promised date". Shipment: giao 2018-08-17 **01:56**,
+hẹn 2018-08-16. Theo quy tắc ngày lịch thì trễ 1 ngày → `late_delivery_logistics` (bàn giao
+2018-08-14 15:30 trước hạn seller 2018-08-16 15:55), hoàn freight 12,57 BRL. Tôi không chắc vì:
+(1) chỉ trễ 2 giờ sau nửa đêm, nếu đáp án so theo giờ thì sẽ là `unsupported_claim`; tôi chọn ngày
+lịch vì policy `late_delivery` ghi rõ "delivery date (calendar day)". (2) Các trường không có
+quy tắc trong policy mà tôi tự chọn: `responsible_parties` của `canceled_order_paid` (đặt
+`platform`), `payment_mismatch` (`platform`), `duplicate_charge` (`payment_provider`), và
+`refund_pending` trong SLA đặt `no_action` với danh sách bên chịu trách nhiệm rỗng. Nếu scorer
+có ràng buộc khác, các case này mất một phần điểm nghiệp vụ. Cách sửa: khi có điểm public của
+scorer, so từng nhóm `primary_issue` để chỉnh party/status, không đổi logic phân loại.
 
 ## 4. Giới hạn
 
@@ -67,17 +138,22 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
 
 | Phần mô phỏng | Hệ quả cho kết luận |
 |---|---|
-| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | <điền> |
-| Lời khiếu nại sinh từ mẫu câu | <điền> |
-| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | <điền> |
-| Chấm bằng scorer so với đáp án có sẵn | <điền> |
+| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | 11 loại vấn đề phân bố gần đều (9–10 case/loại) và mỗi case chỉ có một vấn đề rõ ràng; luật của tôi (vd "trùng = cùng `authorization_id` và cùng số tiền") khớp dữ liệu sinh nhưng chưa được thử với đơn có nhiều vấn đề cùng lúc hay refund một phần, nên độ chính xác thực tế sẽ thấp hơn |
+| Lời khiếu nại sinh từ mẫu câu | Regex 5 nhóm intent đọc đúng mọi câu mẫu tiếng Anh; với tin nhắn thật (tiếng Bồ Đào Nha, viết tắt, nhiều ý) regex sẽ trượt. Vì tôi rẽ nhánh theo `order_status` trước nên đơn huỷ/hết hàng vẫn đúng, nhưng phân biệt "giao trễ" với "thanh toán" phụ thuộc hoàn toàn vào intent |
+| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | Lỗi 503 độc lập, đều theo xác suất, không có độ trễ mạng thật: số đo `fault=0.2` (96 retry, 1 fallback) chỉ đúng cho lỗi ngẫu nhiên không tương quan; một sự cố kéo dài vài phút (lỗi tương quan) sẽ làm mọi case trong khoảng đó fallback, và retry 3 lần với backoff tối đa ~2s không che được |
+| Chấm bằng scorer so với đáp án có sẵn | Đáp án chứa lựa chọn của người ra đề cho các trường policy không nói (bên chịu trách nhiệm, `case_status` của refund đang chờ); điểm cao nghĩa là khớp quy ước của bộ case, không chứng minh kết luận đúng với nhân viên CSKH thật |
 
 ## 5. Ghi nhận hỗ trợ
 
 AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người đã trao đổi:
 
-<điền>
+- Claude Code (Claude Opus 5.5): hỗ trợ cài đặt môi trường, khảo sát evidence qua MCP, viết
+  `solve_case` (coordinator, các agent, verifier), soạn `ARCHITECTURE.md` và bản nháp báo cáo.
+  Tôi đã đọc lại và giải thích được từng nhánh trong `workflow.py`.
+- Tài liệu: `README.md`, `docs/GUIDE.md`, `docs/mock-server.md`, `docs/resilience.md`,
+  `contracts/schemas/l3a-output-v2.schema.json`, `contracts/scoring/scoring-policy-v2.json`.
+- Không trao đổi bài với học viên khác.
 
 ## 6. Bonus (nếu làm)
 
-<điền: bài nào, thư mục `advanced/...`, cách chạy, ảnh chụp hoặc GIF, test>
+Không làm bài nâng cao.
